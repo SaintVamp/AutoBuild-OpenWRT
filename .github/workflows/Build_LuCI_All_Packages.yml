@@ -1,0 +1,228 @@
+name: SV-Wrt_Build_LuCI_All_Packages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  conf_name: x86.config
+  BRANCH_NAME: openwrt-25.12
+  version_name: x86_64
+
+jobs:
+  build_all_luci_packages:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v4
+
+    - name: Init Building Dependencies
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        sudo timedatectl set-timezone Asia/Shanghai
+        docker rmi $(docker images -q) || true
+        sudo -E apt-get remove -y --purge azure-cli ghc zulu* hhvm llvm* firefox google* dotnet* powershell mysql* php* mssql-tools msodbcsql17 android* || true
+        sudo -E apt-get update -y
+        sudo -E apt-get install -y build-essential asciidoc binutils bzip2 coreutils gawk gettext git libncurses5-dev libz-dev patch unzip zlib1g-dev lib32gcc-s1 libc6-dev-i386 subversion flex uglifyjs git-core p7zip p7zip-full msmtp libssl-dev texinfo libreadline-dev libglib2.0-dev xmlto qemu-utils upx libelf-dev autoconf automake libtool autopoint ccache curl wget vim nano python3 python3-pip python3-ply haveged lrzsz device-tree-compiler scons antlr3 gperf ecj fastjar re2c xz-utils tar
+        for i in $(ls /usr/bin/*-8); do sudo -E ln -sf $i ${i%%-8*}; done
+        sudo -E ln -sf /usr/include/asm-generic /usr/include/asm
+        sudo -E apt-get autoremove -y --purge
+        sudo -E apt-get clean -y
+        sudo -E swapoff -a
+        sudo -E rm -rf /usr/share/dotnet /etc/mysql /etc/php /usr/local/lib/android /opt/ghc /swapfile /imagegeneration /mnt/swapfile /opt/hostedtoolcache /usr/local/.ghcup
+
+    - name: Clone Source and Install Feeds
+      run: |
+        set -euo pipefail
+        cd "/home/runner"
+        git clone --branch "${BRANCH_NAME}" --single-branch "https://github.com/SVGROUP/openwrt" "openwrt"
+        sudo chown -R runner:runner "openwrt"
+        cd "/home/runner/openwrt"
+        ./scripts/feeds update -a
+        ./scripts/feeds install -a -d m
+
+    - name: Select Every LuCI Package
+      run: |
+        set -euo pipefail
+        cd "/home/runner/openwrt"
+        cp -f "${GITHUB_WORKSPACE}/configs/${conf_name}" ".config"
+        make defconfig
+
+        # 从 LuCI feed 的包元数据获取真实包名，包含 modules、protocols、
+        # themes、libs、collections、translations，而不只 applications。
+        ./scripts/feeds list -r luci | awk 'NF >= 1 {print $1}' | sort -u > /tmp/luci-packages.txt
+        test -s /tmp/luci-packages.txt
+
+        python3 - <<'PY'
+        from pathlib import Path
+
+        packages = Path("/tmp/luci-packages.txt").read_text().split()
+        keys = {"CONFIG_PACKAGE_" + package for package in packages}
+        path = Path(".config")
+        lines = path.read_text().splitlines()
+        kept = []
+        for line in lines:
+            key = line.split("=", 1)[0]
+            if key in keys or any(line == f"# {key} is not set" for key in keys):
+                continue
+            kept.append(line)
+        kept.extend(f"CONFIG_PACKAGE_{package}=m" for package in packages)
+        path.write_text("\n".join(kept) + "\n")
+        print(f"Selected {len(packages)} LuCI packages as =m")
+        PY
+
+        cp /tmp/luci-packages.txt /tmp/luci-selected-packages.txt
+        make defconfig
+
+        python3 - <<'PY'
+        from pathlib import Path
+
+        config = {}
+        for line in Path(".config").read_text().splitlines():
+            if line.startswith("CONFIG_PACKAGE_") and "=" in line:
+                key, value = line.split("=", 1)
+                config[key.removeprefix("CONFIG_PACKAGE_")] = value
+
+        unselected = [
+            package for package in Path("/tmp/luci-packages.txt").read_text().split()
+            if config.get(package) not in {"m", "y"}
+        ]
+        if unselected:
+            Path("/tmp/luci-unselected-packages.txt").write_text("\n".join(unselected) + "\n")
+            print("The following packages were not selected after defconfig:")
+            print("\n".join(unselected))
+            raise SystemExit("ERROR: Resolve missing dependencies before compiling all LuCI packages.")
+        PY
+
+    - name: Enable ccache and Generate Cache Key
+      id: cache_key
+      run: |
+        set -euo pipefail
+        cd "/home/runner/openwrt"
+        if ! grep -q '^CONFIG_CCACHE=y$' .config; then
+          echo "CONFIG_CCACHE=y" >> .config
+        fi
+        echo "CCACHE_DIR=/home/runner/openwrt/.ccache" >> "$GITHUB_ENV"
+        make defconfig
+        SOURCE_HASH=$({
+          printf 'config=%s\n' "$(sha256sum .config | awk '{print $1}')"
+          printf 'openwrt=%s\n' "$(git rev-parse HEAD)"
+          for feed in feeds/*; do
+            [ -e "${feed}/.git" ] || continue
+            printf '%s=%s\n' "$(basename "$feed")" "$(git -C "$feed" rev-parse HEAD)"
+          done
+        } | sha256sum | awk '{print $1}')
+        echo "key=openwrt-build-${{ runner.os }}-${BRANCH_NAME}-${SOURCE_HASH}" >> "$GITHUB_OUTPUT"
+
+    - name: Restore Compatible Build Cache
+      uses: actions/cache@v4
+      id: cache
+      with:
+        path: |
+          /home/runner/openwrt/dl
+          /home/runner/openwrt/build_dir
+          /home/runner/openwrt/staging_dir
+          /home/runner/openwrt/.ccache
+        key: ${{ steps.cache_key.outputs.key }}
+        restore-keys: |
+          openwrt-build-${{ runner.os }}-${{ env.BRANCH_NAME }}-
+
+    - name: Build All LuCI Packages Without Firmware Images
+      run: |
+        set -euo pipefail
+        cd "/home/runner/openwrt"
+        make defconfig
+        make package/feeds/luci/clean V=s
+        make -j$(($(nproc)+1)) V=s package/feeds/luci/compile
+
+    - name: Verify and Prepare APK Release
+      run: |
+        set -euo pipefail
+        release_tag="${version_name}-luci-all-$(date +%s)"
+        echo "release_tag=$release_tag" >> "$GITHUB_ENV"
+
+        cd "/home/runner/openwrt"
+        rm -rf ./artifact
+        mkdir -p ./artifact/package
+        (
+          cd ./bin
+          for dir in packages targets; do
+            [ -d "$dir" ] || continue
+            find "$dir" -type f \( -name '*.apk' -o -name '*.ipk' \) \
+              -exec cp --parents '{}' ../artifact/package/ \;
+          done
+        )
+
+        built_apk_count=$(find ./bin -type f -name '*.apk' | wc -l)
+        saved_apk_count=$(find ./artifact/package -type f -name '*.apk' | wc -l)
+        built_ipk_count=$(find ./bin -type f -name '*.ipk' | wc -l)
+        saved_ipk_count=$(find ./artifact/package -type f -name '*.ipk' | wc -l)
+        echo "APK: built=$built_apk_count, collected=$saved_apk_count"
+        echo "IPK: built=$built_ipk_count, collected=$saved_ipk_count"
+
+        if [ "$built_apk_count" -eq 0 ] && [ "$built_ipk_count" -eq 0 ]; then
+          echo "ERROR: No APK/IPK packages were found under bin/."
+          exit 1
+        fi
+        if [ "$built_apk_count" -ne "$saved_apk_count" ] || [ "$built_ipk_count" -ne "$saved_ipk_count" ]; then
+          echo "ERROR: Some generated packages were not collected."
+          exit 1
+        fi
+
+        # 25.12 APK 文件名为 package-version.apk；旧版 IPK 使用 package_version.ipk。
+        python3 - <<'PY'
+        from pathlib import Path
+
+        packages = Path("/tmp/luci-selected-packages.txt").read_text().split()
+        files = [path.name for path in Path("bin").rglob("*") if path.is_file()]
+        missing = [
+            package for package in packages
+            if not any(
+                name.startswith(package + "-") and name.endswith(".apk")
+                or name.startswith(package + "_") and name.endswith(".ipk")
+                for name in files
+            )
+        ]
+        Path("luci-selected-packages.txt").write_text("\n".join(packages) + "\n")
+        if missing:
+            Path("luci-missing-packages.txt").write_text("\n".join(missing) + "\n")
+            print("Selected LuCI packages without an APK/IPK artifact:")
+            print("\n".join(missing))
+            raise SystemExit("ERROR: Not every selected LuCI package produced an APK/IPK artifact.")
+        print(f"Verified all {len(packages)} selected LuCI packages.")
+        PY
+
+        cp /tmp/luci-selected-packages.txt ./artifact/
+        find ./artifact/package -type f -printf '%P\n' | sort > ./artifact/package-file-list.txt
+        (
+          cd ./artifact
+          zip -q -0 -r "../SV-Wrt-LuCI-All-SV-${release_tag}.zip" \
+            package package-file-list.txt luci-selected-packages.txt
+        )
+
+    - name: Upload Build Diagnostics on Failure
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: luci-all-build-diagnostics-${{ github.run_id }}
+        path: |
+          /home/runner/openwrt/.config
+          /home/runner/openwrt/logs/
+          /home/runner/openwrt/luci-missing-packages.txt
+        if-no-files-found: warn
+
+    - name: Create Release and Upload Assets
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: ${{ env.release_tag }}
+        name: SV-Wrt-LuCI-All-${{ env.release_tag }}
+        draft: false
+        prerelease: false
+        files: |
+          /home/runner/openwrt/SV-Wrt-LuCI-All-SV-${{ env.release_tag }}.zip
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
