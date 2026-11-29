@@ -43,7 +43,9 @@ jobs:
         sudo chown -R runner:runner "openwrt"
         cd "/home/runner/openwrt"
         ./scripts/feeds update -a
-        ./scripts/feeds install -a -d m
+        # 只安装 feed，不使用 -d m：后者会把所有 feed 包默认设为 m，
+        # 并可能引入 nginx/dnsdist 等无关包的递归依赖。
+        ./scripts/feeds install -a
 
     - name: Select Every LuCI Package
       run: |
@@ -52,27 +54,47 @@ jobs:
         cp -f "${GITHUB_WORKSPACE}/configs/${conf_name}" ".config"
         make defconfig
 
-        # 从 LuCI feed 的包元数据获取真实包名，包含 modules、protocols、
-        # themes、libs、collections、translations，而不只 applications。
+        # 从 LuCI feed 的包元数据获取真实包名，包含 applications、modules、
+        # protocols、themes、libs、collections、translations。
         ./scripts/feeds list -r luci | awk 'NF >= 1 {print $1}' | sort -u > /tmp/luci-packages.txt
         test -s /tmp/luci-packages.txt
+
+        # 翻译包的 DEFAULT 是 LUCI_LANG_<语言> || (ALL && m)，不能只把
+        # CONFIG_PACKAGE_luci-i18n-* 设为 m 而不启用对应语言。
+        awk '/^LUCI_LANG\.[a-zA-Z0-9_]+=/ {
+          sub(/^LUCI_LANG\./, "", $1)
+          sub(/=.*/, "", $1)
+          print $1
+        }' feeds/luci/luci.mk | sort -u > /tmp/luci-languages.txt
+        test -s /tmp/luci-languages.txt
 
         python3 - <<'PY'
         from pathlib import Path
 
         packages = Path("/tmp/luci-packages.txt").read_text().split()
-        keys = {"CONFIG_PACKAGE_" + package for package in packages}
+        languages = Path("/tmp/luci-languages.txt").read_text().split()
+        managed_keys = {"CONFIG_PACKAGE_" + package for package in packages}
+        managed_keys.update("CONFIG_LUCI_LANG_" + language for language in languages)
         path = Path(".config")
-        lines = path.read_text().splitlines()
         kept = []
-        for line in lines:
+        for line in path.read_text().splitlines():
             key = line.split("=", 1)[0]
-            if key in keys or any(line == f"# {key} is not set" for key in keys):
+            if key in managed_keys:
+                # 保留 x86.config 已显式启用的设置，例如 luci-app-all=y
+                # 和 nginx-full=y；其余 LuCI 包统一设为 m。
+                if key.startswith("CONFIG_PACKAGE_") and line == key + "=y":
+                    kept.append(line)
                 continue
             kept.append(line)
-        kept.extend(f"CONFIG_PACKAGE_{package}=m" for package in packages)
+        kept.extend(f"CONFIG_LUCI_LANG_{language}=y" for language in languages)
+        kept.extend(
+            f"CONFIG_PACKAGE_{package}=m"
+            for package in packages
+            if f"CONFIG_PACKAGE_{package}=y" not in kept
+        )
         path.write_text("\n".join(kept) + "\n")
-        print(f"Selected {len(packages)} LuCI packages as =m")
+        print(f"Enabled {len(languages)} LuCI languages")
+        print(f"Requested all {len(packages)} LuCI packages")
         PY
 
         cp /tmp/luci-packages.txt /tmp/luci-selected-packages.txt
@@ -93,9 +115,10 @@ jobs:
         ]
         if unselected:
             Path("/tmp/luci-unselected-packages.txt").write_text("\n".join(unselected) + "\n")
-            print("The following packages were not selected after defconfig:")
+            print("The following packages have unmet dependencies after defconfig:")
             print("\n".join(unselected))
-            raise SystemExit("ERROR: Resolve missing dependencies before compiling all LuCI packages.")
+            raise SystemExit("ERROR: Resolve unmet dependencies before compiling all LuCI packages.")
+        print(f"Verified selection of all {len(packages)} LuCI packages")
         PY
 
     - name: Enable ccache and Generate Cache Key
@@ -173,35 +196,73 @@ jobs:
           exit 1
         fi
 
-        # 25.12 APK 文件名为 package-version.apk；旧版 IPK 使用 package_version.ipk。
+        # 按 APK 包内元数据核对真实 name，避免 luci-app-adblock 误匹配
+        # luci-app-adblock-fast；IPK 则按 control 文件中的 Package 字段核对。
+        APK_TOOL="/home/runner/openwrt/staging_dir/host/bin/apk"
+        if [ "$built_apk_count" -gt 0 ] && [ ! -x "$APK_TOOL" ]; then
+          echo "ERROR: APK files exist but the OpenWrt host apk tool is unavailable."
+          exit 1
+        fi
+        export APK_TOOL
         python3 - <<'PY'
+        import os
+        import subprocess
+        import tarfile
         from pathlib import Path
 
         packages = Path("/tmp/luci-selected-packages.txt").read_text().split()
-        files = [path.name for path in Path("bin").rglob("*") if path.is_file()]
-        missing = [
-            package for package in packages
-            if not any(
-                name.startswith(package + "-") and name.endswith(".apk")
-                or name.startswith(package + "_") and name.endswith(".ipk")
-                for name in files
+        produced = set()
+        apk_tool = os.environ["APK_TOOL"]
+        for path in Path("bin").rglob("*.apk"):
+            result = subprocess.run(
+                [apk_tool, "manifest", str(path.resolve())],
+                check=True, capture_output=True, text=True,
             )
-        ]
+            name = next(
+                (token[5:] for token in result.stdout.split()
+                 if token.startswith("name:") and len(token) > 5),
+                None,
+            )
+            if not name:
+                raise RuntimeError(f"APK has no name in its metadata: {path}")
+            produced.add(name)
+        for path in Path("bin").rglob("*.ipk"):
+            with tarfile.open(path, "r:*") as archive:
+                members = [m for m in archive.getmembers()
+                           if m.name in {"control.tar.gz", "./control.tar.gz"}]
+                if len(members) != 1:
+                    raise RuntimeError(f"IPK has no control.tar.gz: {path}")
+                with tarfile.open(fileobj=archive.extractfile(members[0]), mode="r:*") as control:
+                    entry = next((m for m in control.getmembers()
+                                  if m.name in {"control", "./control"}), None)
+                    if entry is None:
+                        raise RuntimeError(f"IPK has no control metadata: {path}")
+                    metadata = control.extractfile(entry).read().decode()
+                    name = next((line.split(":", 1)[1].strip()
+                                 for line in metadata.splitlines()
+                                 if line.startswith("Package:")), None)
+                    if not name:
+                        raise RuntimeError(f"IPK has no Package metadata: {path}")
+                    produced.add(name)
+
+        missing = [package for package in packages if package not in produced]
         Path("luci-selected-packages.txt").write_text("\n".join(packages) + "\n")
+        Path("luci-produced-packages.txt").write_text("\n".join(sorted(produced)) + "\n")
         if missing:
             Path("luci-missing-packages.txt").write_text("\n".join(missing) + "\n")
             print("Selected LuCI packages without an APK/IPK artifact:")
             print("\n".join(missing))
             raise SystemExit("ERROR: Not every selected LuCI package produced an APK/IPK artifact.")
-        print(f"Verified all {len(packages)} selected LuCI packages.")
+        print(f"Verified exact package metadata for all {len(packages)} selected LuCI packages.")
         PY
 
         cp /tmp/luci-selected-packages.txt ./artifact/
+        cp ./luci-produced-packages.txt ./artifact/
         find ./artifact/package -type f -printf '%P\n' | sort > ./artifact/package-file-list.txt
         (
           cd ./artifact
           zip -q -0 -r "../SV-Wrt-LuCI-All-SV-${release_tag}.zip" \
-            package package-file-list.txt luci-selected-packages.txt
+            package package-file-list.txt luci-selected-packages.txt luci-produced-packages.txt
         )
 
     - name: Upload Build Diagnostics on Failure
@@ -213,6 +274,9 @@ jobs:
           /home/runner/openwrt/.config
           /home/runner/openwrt/logs/
           /home/runner/openwrt/luci-missing-packages.txt
+          /tmp/luci-unselected-packages.txt
+          /tmp/luci-packages.txt
+          /tmp/luci-languages.txt
         if-no-files-found: warn
 
     - name: Create Release and Upload Assets
