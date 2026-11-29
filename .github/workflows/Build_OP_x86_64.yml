@@ -1,11 +1,15 @@
 name: SV-Wrt_x86_64
 
-on: 
+on:
   repository_dispatch:
   workflow_dispatch:
   push:
     branches:
       - master
+
+permissions:
+  contents: write
+
 env:
   conf_name: x86.config
   BRANCH_NAME: openwrt-25.12
@@ -65,15 +69,30 @@ jobs:
         cd "/home/runner/openwrt"
         cp -f "${GITHUB_WORKSPACE}/configs/${conf_name}" ".config"
 
-    # ----- 新增：生成缓存 key（基于配置文件内容、分支名和运行环境）-----
+    - name: Enable ccache
+      run: |
+        cd "/home/runner/openwrt"
+        if ! grep -q '^CONFIG_CCACHE=y$' .config; then
+          echo "CONFIG_CCACHE=y" >> .config
+        fi
+        echo "CCACHE_DIR=/home/runner/openwrt/.ccache" >> "$GITHUB_ENV"
+        make defconfig
+
     - name: Generate cache key
       id: cache_key
       run: |
+        set -euo pipefail
         cd "/home/runner/openwrt"
-        CONFIG_HASH=$(sha256sum .config | awk '{print $1}')
-        echo "key=openwrt-build-${{ runner.os }}-${{ env.BRANCH_NAME }}-${CONFIG_HASH}" >> $GITHUB_OUTPUT
+        SOURCE_HASH=$({
+          printf 'config=%s\n' "$(sha256sum .config | awk '{print $1}')"
+          printf 'openwrt=%s\n' "$(git rev-parse HEAD)"
+          for feed in feeds/*; do
+            [ -e "${feed}/.git" ] || continue
+            printf '%s=%s\n' "$(basename "$feed")" "$(git -C "$feed" rev-parse HEAD)"
+          done
+        } | sha256sum | awk '{print $1}')
+        echo "key=openwrt-build-${{ runner.os }}-${BRANCH_NAME}-${SOURCE_HASH}" >> "$GITHUB_OUTPUT"
 
-    # ----- 新增：缓存关键目录 -----
     - name: Cache dl, build_dir, staging_dir and ccache
       uses: actions/cache@v4
       id: cache
@@ -86,57 +105,76 @@ jobs:
         key: ${{ steps.cache_key.outputs.key }}
         restore-keys: |
           openwrt-build-${{ runner.os }}-${{ env.BRANCH_NAME }}-
-          openwrt-build-${{ runner.os }}-
-
-    # ----- 新增：启用 ccache（若配置文件中未开启，可手动添加）-----
-    - name: Enable ccache
-      run: |
-        cd "/home/runner/openwrt"
-        # 如果 .config 中还没有启用 ccache，则追加一行
-        if ! grep -q "CONFIG_CCACHE=y" .config; then
-          echo "CONFIG_CCACHE=y" >> .config
-        fi
-        # 设置 ccache 缓存目录环境变量（供后续 make 使用）
-        echo "CCACHE_DIR=/home/runner/openwrt/.ccache" >> $GITHUB_ENV
 
     - name: Build SV-Wrt
       run: |
         cd "/home/runner/openwrt"
         make defconfig
-        make -j$[$(nproc)+1]
-#        make -j1 V=sc
-#        make -j$[$(nproc)+1] V=sc
+        make -j$(($(nproc)+1))
+        # 调试编译错误时改用：make -j1 V=sc
 
     - name: Prepare Release Zip File
       id: assemble_artifact
       run: |
+        set -euo pipefail
         release_tag="${version_name}-$(date +%s)"
-        echo "release_tag=$release_tag" >> $GITHUB_ENV
+        echo "release_tag=$release_tag" >> "$GITHUB_ENV"
+
         cd "/home/runner/openwrt"
-        mkdir -p ./artifact/package
-        mkdir -p ./artifact/buildinfo
-        mkdir -p ./artifact/firmware
-        cp -rf $(find ./bin/targets/ -type f -name "*.img.gz") ./artifact/firmware/ || true
-        cp -rf $(find ./bin/packages/ -type f -name "*.ipk") ./artifact/package/ || true
-        cp -rf $(find ./bin/targets/ -type f -name "*.ipk") ./artifact/package/ || true
-        cp -rf $(find ./bin/targets/ -type f -name "*.buildinfo" -o -name "*.manifest") ./artifact/buildinfo/ || true
-        zip -q -0 -r SV-Wrt-Package-SV-${release_tag}.zip ./artifact/package/ || true
-        zip -q -0 -r SV-Wrt-BuildInfo-SV-${release_tag}.zip ./artifact/buildinfo/ || true
-        zip -q -0 -r SV-Wrt-Firmware-SV-${release_tag}.zip ./artifact/firmware/ || true
-        zip -q -0 -r SV-Wrt-Download-SV-${release_tag}.zip ./dl/ || true
-        echo "---------------------"
+        rm -rf ./artifact
+        mkdir -p ./artifact/package ./artifact/buildinfo ./artifact/firmware
+
+        # 保留 packages/ 和 targets/ 的目录结构，避免同名包互相覆盖。
+        (
+          cd ./bin
+          for dir in packages targets; do
+            [ -d "$dir" ] || continue
+            find "$dir" -type f \( -name '*.apk' -o -name '*.ipk' \) \
+              -exec cp --parents '{}' ../artifact/package/ \;
+          done
+
+          if [ -d targets ]; then
+            find targets -type f -name '*.img.gz' \
+              -exec cp --parents '{}' ../artifact/firmware/ \;
+            find targets -type f \( -name '*.buildinfo' -o -name '*.manifest' \) \
+              -exec cp --parents '{}' ../artifact/buildinfo/ \;
+          fi
+        )
+
+        built_apk_count=$(find ./bin -type f -name '*.apk' | wc -l)
+        saved_apk_count=$(find ./artifact/package -type f -name '*.apk' | wc -l)
+        built_ipk_count=$(find ./bin -type f -name '*.ipk' | wc -l)
+        saved_ipk_count=$(find ./artifact/package -type f -name '*.ipk' | wc -l)
+
+        echo "APK: built=$built_apk_count, collected=$saved_apk_count"
+        echo "IPK: built=$built_ipk_count, collected=$saved_ipk_count"
+
+        if [ "$built_apk_count" -eq 0 ] && [ "$built_ipk_count" -eq 0 ]; then
+          echo "ERROR: No APK/IPK packages were found under bin/."
+          exit 1
+        fi
+        if [ "$built_apk_count" -ne "$saved_apk_count" ] || [ "$built_ipk_count" -ne "$saved_ipk_count" ]; then
+          echo "ERROR: Some generated packages were not collected."
+          exit 1
+        fi
+
+        (
+          cd ./artifact
+          zip -q -0 -r "../SV-Wrt-Package-SV-${release_tag}.zip" package
+          zip -q -0 -r "../SV-Wrt-BuildInfo-SV-${release_tag}.zip" buildinfo
+          zip -q -0 -r "../SV-Wrt-Firmware-SV-${release_tag}.zip" firmware
+        )
+        zip -q -0 -r "SV-Wrt-Download-SV-${release_tag}.zip" ./dl/
 
     - name: Check Build Info
       id: check_build_info
       run: |
-        echo ${GITHUB_WORKSPACE}
         cd "/home/runner/openwrt"
-        ls artifact/buildinfo/
-        echo "---------------------"
-        ls artifact/package/
-        echo "---------------------"
-        ls bin/targets/
-        echo "---------------------"
+        echo "Workspace: ${GITHUB_WORKSPACE}"
+        echo "--------------------- Collected files ---------------------"
+        find ./artifact -type f -printf '%P\n' | sort
+        echo "--------------------- Target files ---------------------"
+        find ./bin/targets -maxdepth 5 -type f -printf '%P\n' | sort
 
     - name: Create Release and Upload Assets
       uses: softprops/action-gh-release@v2
