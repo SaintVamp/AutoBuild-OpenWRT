@@ -97,6 +97,16 @@ jobs:
                 "lxc-configs", "lxc-hooks", "lxc-templates", "flock",
                 "getopt", "tar", "libcap", "liblxc",
             ],
+            # GNU tar's conditional dependencies are selected by the TAR_*
+            # defaults in x86.config. They must also be explicitly requested:
+            # requesting tar alone does not pull in these optional libraries.
+            "tar": [
+                "bzip2", "libacl", "libattr", "libzstd",
+                "xz", "xz-utils", "liblzma",
+            ],
+            # xz and libacl each have another plain runtime dependency.
+            "xz": ["xz-utils", "liblzma"],
+            "libacl": ["libattr"],
             "lxc-common": [],
             "lxc-configs": [],
             "lxc-hooks": [],
@@ -110,6 +120,11 @@ jobs:
             "strongswan-swanctl": ["strongswan-mod-vici"],
             "swanmon": ["davici", "glib2", "libjson-c"],
         }
+        required_config = {
+            # lxc-create needs BusyBox's tar long options and xz/getopt
+            # support. The upstream LXC option enables those consistently.
+            "CONFIG_LXC_BUSYBOX_OPTIONS": "y",
+        }
         required_packages = {
             package
             for parent, dependencies in runtime_dependencies.items()
@@ -121,14 +136,14 @@ jobs:
         managed_keys = {"CONFIG_PACKAGE_" + package for package in packages}
         managed_keys.update("CONFIG_PACKAGE_" + package for package in required_packages)
         managed_keys.update("CONFIG_LUCI_LANG_" + language for language in languages)
+        managed_keys.update(required_config)
         path = Path(".config")
         kept = []
         retained_y = set()
         for line in path.read_text().splitlines():
             key = line.split("=", 1)[0]
-            is_managed = key in managed_keys or any(
-                line == f"# {managed_key} is not set" for managed_key in managed_keys
-            )
+            commented_key = line.removeprefix("# ").removesuffix(" is not set")
+            is_managed = key in managed_keys or commented_key in managed_keys
             if is_managed:
                 # 保留 x86.config 已显式启用的设置，例如 luci-app-all=y
                 # 和 nginx-full=y；其余 LuCI 包及其运行时依赖设为 m。
@@ -138,6 +153,7 @@ jobs:
                 continue
             kept.append(line)
         kept.extend(f"CONFIG_LUCI_LANG_{language}=y" for language in languages)
+        kept.extend(f"{key}={value}" for key, value in required_config.items())
         for package in sorted(set(packages) | required_packages):
             key = f"CONFIG_PACKAGE_{package}"
             if key not in retained_y:
@@ -146,12 +162,15 @@ jobs:
         Path("/tmp/luci-requested-config.txt").write_text(
             "\n".join(line for line in kept if line.startswith("CONFIG_LUCI_")
                      or line.startswith("CONFIG_PACKAGE_luci-")
+                     or line in {f"{k}={v}" for k, v in required_config.items()}
                      or any(line.startswith(f"CONFIG_PACKAGE_{p}=")
                             for p in required_packages)) + "\n"
         )
         print(f"Enabled {len(languages)} LuCI languages")
         print(f"Requested all {len(packages)} LuCI packages")
         print(f"Explicitly requested {len(required_packages)} runtime dependencies")
+        for key, value in required_config.items():
+            print(f"Requested {key}={value}")
         PY
 
         cp /tmp/luci-packages.txt /tmp/luci-selected-packages.txt
@@ -162,22 +181,34 @@ jobs:
         from pathlib import Path
 
         config = {}
+        packages = Path("/tmp/luci-packages.txt").read_text().split()
+        runtime_dependencies = Path("/tmp/luci-runtime-dependencies.txt").read_text().split()
         for line in Path(".config").read_text().splitlines():
             if line.startswith("CONFIG_PACKAGE_") and "=" in line:
                 key, value = line.split("=", 1)
                 config[key.removeprefix("CONFIG_PACKAGE_")] = value
 
         unselected = [
-            package for package in Path("/tmp/luci-packages.txt").read_text().split()
+            package for package in packages
             if config.get(package) not in {"m", "y"}
         ]
         unselected_runtime = [
-            package for package in Path("/tmp/luci-runtime-dependencies.txt").read_text().split()
+            package for package in runtime_dependencies
             if config.get(package) not in {"m", "y"}
         ]
+        resolved_config = dict(
+            line.split("=", 1)
+            for line in Path(".config").read_text().splitlines()
+            if "=" in line and not line.startswith("# ")
+        )
+        for key, expected in {"CONFIG_LXC_BUSYBOX_OPTIONS": "y"}.items():
+            actual = resolved_config.get(key, "n")
+            print(f"Resolved {key}={actual}")
+            if actual != expected:
+                raise SystemExit(f"ERROR: {key} must be {expected}, got {actual}.")
         for package in [
             "luci-app-librespeed", "luci-app-lxc", "luci-app-strongswan-swanctl",
-            *Path("/tmp/luci-runtime-dependencies.txt").read_text().split(),
+            *runtime_dependencies,
         ]:
             print(f"Resolved CONFIG_PACKAGE_{package}={config.get(package, 'n')}")
         if unselected_runtime:
