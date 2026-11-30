@@ -265,8 +265,42 @@ jobs:
         set -euo pipefail
         cd "/home/runner/openwrt"
         make defconfig
-        make package/feeds/luci/clean V=s
-        make -j$(($(nproc)+1)) V=s package/feeds/luci/compile
+
+        # OpenWrt 只提供具体包目录的 compile target，没有
+        # package/feeds/luci/compile 这种 feed 级总目标。每个 LuCI
+        # Makefile 对应一个编译目录，可包含应用及多个语言翻译包。
+        mapfile -t luci_targets < <(
+          find -L package/feeds/luci -mindepth 2 -maxdepth 2 \
+            -type f -name Makefile -printf '%h/compile\n' | sort -u
+        )
+        test "${#luci_targets[@]}" -gt 0
+        printf '%s\n' "${luci_targets[@]}" > /tmp/luci-compile-targets.txt
+        echo "Compiling ${#luci_targets[@]} LuCI source directories and their dependencies"
+
+        # 通过 OpenWrt 官方目标数据库预检，避免 make -n 的递归规则
+        # 意外执行构建，也避免拼写出不存在的 feed 级目标。
+        make printdb > /tmp/luci-build-targets.txt
+        python3 - <<'PY'
+        import re
+        from pathlib import Path
+
+        targets = set(Path("/tmp/luci-compile-targets.txt").read_text().splitlines())
+        database = Path("/tmp/luci-build-targets.txt").read_text()
+        found = {
+            match.group(1)
+            for match in re.finditer(
+                r"(?m)^(package/feeds/luci/[^/\s]+/compile):(?:\s|$)", database
+            )
+        }
+        missing = sorted(targets - found)
+        if missing:
+            print("Missing OpenWrt LuCI compile targets:")
+            print("\n".join(missing))
+            raise SystemExit(1)
+        print(f"Verified all {len(targets)} LuCI compile targets in the OpenWrt database")
+        PY
+        # 单包编译入口的外层 make 使用 -j1，由包规则调度依赖和并行构建。
+        make -j1 V=s "${luci_targets[@]}"
 
     - name: Verify and Prepare APK Release
       run: |
