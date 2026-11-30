@@ -1,6 +1,9 @@
 name: SV-Wrt_Build_LuCI_All_Packages
 
 on:
+  push:
+    branches:
+      - pack
   workflow_dispatch:
 
 permissions:
@@ -73,32 +76,87 @@ jobs:
 
         packages = Path("/tmp/luci-packages.txt").read_text().split()
         languages = Path("/tmp/luci-languages.txt").read_text().split()
+
+        # 日志中仅剩这 3 个应用。它们的依赖链包含不带 '+' 的运行时依赖
+        # （例如 librespeed-cli、lxc 和 strongswan），Kconfig 不会像处理
+        # '+依赖' 那样自动 select 它们；LibreSpeed 还必须明确选择一个
+        # librespeed-cli 提供者。这里选择 Go 版，保留 Rust 版为未选择。
+        runtime_dependencies = {
+            # LibreSpeed: librespeed-common has a plain dependency on the
+            # librespeed-cli virtual package. Pick the Go implementation.
+            "librespeed-common": [
+                "librespeed-cli", "rpcd-mod-ucode", "jsonfilter", "ucode",
+                "ucode-mod-fs", "ucode-mod-uci", "jshn",
+            ],
+            # LXC: liblxc and its applets have plain dependencies on lxc;
+            # lxc-create also has a plain dependency on tar.
+            "lxc": [],
+            "lxc-attach": ["libcap", "liblxc"],
+            "lxc-console": ["libcap", "liblxc"],
+            "lxc-create": [
+                "lxc-configs", "lxc-hooks", "lxc-templates", "flock",
+                "getopt", "tar", "libcap", "liblxc",
+            ],
+            "lxc-common": [],
+            "lxc-configs": [],
+            "lxc-hooks": [],
+            "lxc-templates": [],
+            "liblxc": ["libcap", "libopenssl", "libdbus"],
+            "rpcd-mod-lxc": ["rpcd", "liblxc"],
+            # StrongSwan: both strongswan-mod-vici and swanctl use a plain
+            # dependency on strongswan; kernel IPsec modules stay automatic.
+            "strongswan": [],
+            "strongswan-mod-vici": [],
+            "strongswan-swanctl": ["strongswan-mod-vici"],
+            "swanmon": ["davici", "glib2", "libjson-c"],
+        }
+        required_packages = {
+            package
+            for parent, dependencies in runtime_dependencies.items()
+            for package in [parent, *dependencies]
+        }
+        Path("/tmp/luci-runtime-dependencies.txt").write_text(
+            "\n".join(sorted(required_packages)) + "\n"
+        )
         managed_keys = {"CONFIG_PACKAGE_" + package for package in packages}
+        managed_keys.update("CONFIG_PACKAGE_" + package for package in required_packages)
         managed_keys.update("CONFIG_LUCI_LANG_" + language for language in languages)
         path = Path(".config")
         kept = []
+        retained_y = set()
         for line in path.read_text().splitlines():
             key = line.split("=", 1)[0]
-            if key in managed_keys:
+            is_managed = key in managed_keys or any(
+                line == f"# {managed_key} is not set" for managed_key in managed_keys
+            )
+            if is_managed:
                 # 保留 x86.config 已显式启用的设置，例如 luci-app-all=y
-                # 和 nginx-full=y；其余 LuCI 包统一设为 m。
+                # 和 nginx-full=y；其余 LuCI 包及其运行时依赖设为 m。
                 if key.startswith("CONFIG_PACKAGE_") and line == key + "=y":
                     kept.append(line)
+                    retained_y.add(key)
                 continue
             kept.append(line)
         kept.extend(f"CONFIG_LUCI_LANG_{language}=y" for language in languages)
-        kept.extend(
-            f"CONFIG_PACKAGE_{package}=m"
-            for package in packages
-            if f"CONFIG_PACKAGE_{package}=y" not in kept
-        )
+        for package in sorted(set(packages) | required_packages):
+            key = f"CONFIG_PACKAGE_{package}"
+            if key not in retained_y:
+                kept.append(key + "=m")
         path.write_text("\n".join(kept) + "\n")
+        Path("/tmp/luci-requested-config.txt").write_text(
+            "\n".join(line for line in kept if line.startswith("CONFIG_LUCI_")
+                     or line.startswith("CONFIG_PACKAGE_luci-")
+                     or any(line.startswith(f"CONFIG_PACKAGE_{p}=")
+                            for p in required_packages)) + "\n"
+        )
         print(f"Enabled {len(languages)} LuCI languages")
         print(f"Requested all {len(packages)} LuCI packages")
+        print(f"Explicitly requested {len(required_packages)} runtime dependencies")
         PY
 
         cp /tmp/luci-packages.txt /tmp/luci-selected-packages.txt
-        make defconfig
+        make defconfig 2>&1 | tee /tmp/luci-defconfig.log
+        cp tmp/.config-package.in /tmp/luci-config-package.in
 
         python3 - <<'PY'
         from pathlib import Path
@@ -113,11 +171,28 @@ jobs:
             package for package in Path("/tmp/luci-packages.txt").read_text().split()
             if config.get(package) not in {"m", "y"}
         ]
+        unselected_runtime = [
+            package for package in Path("/tmp/luci-runtime-dependencies.txt").read_text().split()
+            if config.get(package) not in {"m", "y"}
+        ]
+        for package in [
+            "luci-app-librespeed", "luci-app-lxc", "luci-app-strongswan-swanctl",
+            *Path("/tmp/luci-runtime-dependencies.txt").read_text().split(),
+        ]:
+            print(f"Resolved CONFIG_PACKAGE_{package}={config.get(package, 'n')}")
+        if unselected_runtime:
+            Path("/tmp/luci-unselected-runtime-dependencies.txt").write_text(
+                "\n".join(unselected_runtime) + "\n"
+            )
+            print("Runtime dependencies not selected after defconfig:")
+            print("\n".join(unselected_runtime))
         if unselected:
             Path("/tmp/luci-unselected-packages.txt").write_text("\n".join(unselected) + "\n")
             print("The following packages have unmet dependencies after defconfig:")
             print("\n".join(unselected))
             raise SystemExit("ERROR: Resolve unmet dependencies before compiling all LuCI packages.")
+        if unselected_runtime:
+            raise SystemExit("ERROR: Required LuCI runtime dependencies are not selectable.")
         print(f"Verified selection of all {len(packages)} LuCI packages")
         PY
 
@@ -267,17 +342,40 @@ jobs:
 
     - name: Upload Build Diagnostics on Failure
       if: failure()
+      run: |
+        set -euo pipefail
+        cd "/home/runner/openwrt"
+        rm -rf /tmp/luci-build-diagnostics
+        mkdir -p /tmp/luci-build-diagnostics/tmp /tmp/luci-build-diagnostics/openwrt-logs
+        # 所有诊断文件位于同一父目录，避免 upload-artifact 在绝对路径
+        # 包含 .config 时因公共祖先为 / 而漏传文件。
+        for file in .config tmp/.config-package.in; do
+          if [ -f "$file" ]; then
+            cp -f "$file" "/tmp/luci-build-diagnostics/$file"
+          fi
+        done
+        if [ -d logs ]; then
+          cp -a logs/. /tmp/luci-build-diagnostics/openwrt-logs/
+        fi
+        for name in luci-unselected-packages.txt luci-unselected-runtime-dependencies.txt \
+          luci-packages.txt luci-languages.txt luci-runtime-dependencies.txt \
+          luci-requested-config.txt luci-defconfig.log luci-missing-packages.txt; do
+          for file in "/tmp/$name" "/home/runner/openwrt/$name"; do
+            if [ -f "$file" ]; then
+              cp -f "$file" "/tmp/luci-build-diagnostics/$name"
+            fi
+          done
+        done
+        find /tmp/luci-build-diagnostics -type f -printf '%P\n' | sort
+
+    - name: Upload Build Diagnostics Archive
+      if: failure()
       uses: actions/upload-artifact@v4
       with:
         name: luci-all-build-diagnostics-${{ github.run_id }}
-        path: |
-          /home/runner/openwrt/.config
-          /home/runner/openwrt/logs/
-          /home/runner/openwrt/luci-missing-packages.txt
-          /tmp/luci-unselected-packages.txt
-          /tmp/luci-packages.txt
-          /tmp/luci-languages.txt
-        if-no-files-found: warn
+        path: /tmp/luci-build-diagnostics
+        include-hidden-files: true
+        if-no-files-found: error
 
     - name: Create Release and Upload Assets
       uses: softprops/action-gh-release@v2
