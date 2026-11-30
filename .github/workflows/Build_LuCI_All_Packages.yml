@@ -50,6 +50,16 @@ jobs:
         # 并可能引入 nginx/dnsdist 等无关包的递归依赖。
         ./scripts/feeds install -a
 
+        # AntiBlock 上游重写了 v2.1.2 的仓库历史，OpenWrt 25.12 镜像中的
+        # 新归档与旧 PKG_MIRROR_HASH 不匹配，旧提交也已不再可达。采用
+        # OpenWrt packages 已合入的 3.0.0 修复，继续使用原始归档哈希校验。
+        if [ -d "${GITHUB_WORKSPACE}/package/antiblock" ]; then
+          cp -a "${GITHUB_WORKSPACE}/package/antiblock/." "feeds/packages/net/antiblock/"
+          test "$(awk -F':=' '/^PKG_VERSION:=/{print $2}' feeds/packages/net/antiblock/Makefile)" = "3.0.0"
+          test "$(awk -F':=' '/^PKG_MIRROR_HASH:=/{print $2}' feeds/packages/net/antiblock/Makefile)" = \
+            "8c01fb20f17b1624dd34af2ed538e49d069af173f0108132cc744e77c659a811"
+        fi
+
     - name: Select Every LuCI Package
       run: |
         set -euo pipefail
