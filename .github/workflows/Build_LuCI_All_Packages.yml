@@ -254,6 +254,14 @@ jobs:
             [ -e "${feed}/.git" ] || continue
             printf '%s=%s\n' "$(basename "$feed")" "$(git -C "$feed" rev-parse HEAD)"
           done
+          # Feed 的 Git SHA 不包含本仓库覆盖进去的包定义，必须单独
+          # 哈希，否则只更新覆盖层时会错误复用旧源码和构建状态。
+          if [ -d "${GITHUB_WORKSPACE}/package" ]; then
+            (
+              cd "${GITHUB_WORKSPACE}"
+              find package -type f -print0 | sort -z | xargs -0 sha256sum
+            )
+          fi
         } | sha256sum | awk '{print $1}')
         echo "key=openwrt-build-${{ runner.os }}-${BRANCH_NAME}-${SOURCE_HASH}" >> "$GITHUB_OUTPUT"
 
@@ -309,8 +317,15 @@ jobs:
             raise SystemExit(1)
         print(f"Verified all {len(targets)} LuCI compile targets in the OpenWrt database")
         PY
-        # 单包编译入口的外层 make 使用 -j1，由包规则调度依赖和并行构建。
-        make -j1 V=s "${luci_targets[@]}"
+        # 具体包目录的 compile target 带有 OpenWrt 生成的依赖关系，
+        # 可由顶层 make 并行调度。-j1 曾把大量不相关依赖串行编译，
+        # 运行满 GitHub 单任务 6 小时上限。BUILD_LOG=1 保留各包的
+        # 完整编译器输出，并允许 V=s 与顶层并行构建一起使用。
+        build_jobs=$(nproc)
+        test "${build_jobs}" -ge 1
+        echo "Building with ${build_jobs} parallel top-level make jobs"
+        make -j"${build_jobs}" V=s BUILD_LOG=1 "${luci_targets[@]}" 2>&1 | \
+          tee /tmp/luci-build.log
 
     - name: Verify and Prepare APK Release
       run: |
@@ -415,8 +430,9 @@ jobs:
             package package-file-list.txt luci-selected-packages.txt luci-produced-packages.txt
         )
 
-    - name: Upload Build Diagnostics on Failure
-      if: failure()
+    - name: Upload Build Diagnostics When Build Does Not Succeed
+      # failure() 不包含运行超时等 cancelled 状态，这类运行也需要日志。
+      if: ${{ failure() || cancelled() }}
       run: |
         set -euo pipefail
         cd "/home/runner/openwrt"
@@ -434,7 +450,8 @@ jobs:
         fi
         for name in luci-unselected-packages.txt luci-unselected-runtime-dependencies.txt \
           luci-packages.txt luci-languages.txt luci-runtime-dependencies.txt \
-          luci-requested-config.txt luci-defconfig.log luci-missing-packages.txt; do
+          luci-requested-config.txt luci-defconfig.log luci-missing-packages.txt \
+          luci-compile-targets.txt luci-build.log; do
           for file in "/tmp/$name" "/home/runner/openwrt/$name"; do
             if [ -f "$file" ]; then
               cp -f "$file" "/tmp/luci-build-diagnostics/$name"
@@ -444,7 +461,7 @@ jobs:
         find /tmp/luci-build-diagnostics -type f -printf '%P\n' | sort
 
     - name: Upload Build Diagnostics Archive
-      if: failure()
+      if: ${{ failure() || cancelled() }}
       uses: actions/upload-artifact@v4
       with:
         name: luci-all-build-diagnostics-${{ github.run_id }}
