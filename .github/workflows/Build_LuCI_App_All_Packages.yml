@@ -371,16 +371,24 @@ jobs:
       if: ${{ failure() || cancelled() }}
       run: |
         set -euo pipefail
-        cd "/home/runner/openwrt"
         rm -rf /tmp/luci-app-all-diagnostics
         mkdir -p /tmp/luci-app-all-diagnostics/tmp /tmp/luci-app-all-diagnostics/openwrt-logs
-        for file in .config tmp/.config-package.in; do
-          if [ -f "$file" ]; then
-            cp -f "$file" "/tmp/luci-app-all-diagnostics/$file"
+        # 依赖安装阶段也可能被取消；此时源码树尚未克隆，不能让
+        # 诊断步骤因 cd 不存在目录而覆盖真正的取消信息。
+        if [ -d /home/runner/openwrt ]; then
+          cd /home/runner/openwrt
+          for file in .config tmp/.config-package.in; do
+            if [ -f "$file" ]; then
+              cp -f "$file" "/tmp/luci-app-all-diagnostics/$file"
+            fi
+          done
+          if [ -d logs ]; then
+            cp -a logs/. /tmp/luci-app-all-diagnostics/openwrt-logs/
           fi
-        done
-        if [ -d logs ]; then
-          cp -a logs/. /tmp/luci-app-all-diagnostics/openwrt-logs/
+        else
+          printf '%s\n' \
+            "Build tree does not exist; cancellation or failure occurred before source checkout." \
+            > /tmp/luci-app-all-diagnostics/pre-checkout-status.txt
         fi
         for name in luci-app-all-defconfig.log luci-app-all-config-package.in \
           luci-app-all-selected-packages.txt luci-app-all-selected-luci-packages.txt \
