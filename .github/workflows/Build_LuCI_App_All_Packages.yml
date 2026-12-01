@@ -1,0 +1,416 @@
+name: SV-Wrt_Build_LuCI_App_All_Packages
+
+on:
+  push:
+    branches:
+      - pack
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: luci-app-all-packages-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  conf_name: x86.config
+  BRANCH_NAME: openwrt-25.12
+  version_name: x86_64
+
+jobs:
+  build_luci_app_all_packages:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v4
+
+    - name: Init Building Dependencies
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        sudo timedatectl set-timezone Asia/Shanghai
+        docker rmi $(docker images -q) || true
+        sudo -E apt-get remove -y --purge azure-cli ghc zulu* hhvm llvm* firefox google* dotnet* powershell mysql* php* mssql-tools msodbcsql17 android* || true
+        sudo -E apt-get update -y
+        sudo -E apt-get install -y build-essential asciidoc binutils bzip2 coreutils gawk gettext git libncurses5-dev libz-dev patch unzip zlib1g-dev lib32gcc-s1 libc6-dev-i386 subversion flex uglifyjs git-core p7zip p7zip-full msmtp libssl-dev texinfo libreadline-dev libglib2.0-dev xmlto qemu-utils upx libelf-dev autoconf automake libtool autopoint ccache curl wget vim nano python3 python3-pip python3-ply haveged lrzsz device-tree-compiler scons antlr3 gperf ecj fastjar re2c xz-utils tar
+        for i in $(ls /usr/bin/*-8); do sudo -E ln -sf $i ${i%%-8*}; done
+        sudo -E ln -sf /usr/include/asm-generic /usr/include/asm
+        sudo -E apt-get autoremove -y --purge
+        sudo -E apt-get clean -y
+        sudo -E swapoff -a
+        sudo -E rm -rf /usr/share/dotnet /etc/mysql /etc/php /usr/local/lib/android /opt/ghc /swapfile /imagegeneration /mnt/swapfile /opt/hostedtoolcache /usr/local/.ghcup
+
+    - name: Clone Source and Install Feeds
+      run: |
+        set -euo pipefail
+        cd "/home/runner"
+        git clone --branch "${BRANCH_NAME}" --single-branch "https://github.com/SVGROUP/openwrt" "openwrt"
+        sudo chown -R runner:runner "openwrt"
+        cd "/home/runner/openwrt"
+        ./scripts/feeds update -a
+        # 只安装 feed，不使用 -d m；后者会选择其他无关软件包。
+        ./scripts/feeds install -a
+
+    - name: Select Only luci-app-all and Its Dependency Closure
+      run: |
+        set -euo pipefail
+        cd "/home/runner/openwrt"
+        test -f "package/feeds/luci/luci-app-all/Makefile"
+        cp -f "${GITHUB_WORKSPACE}/configs/${conf_name}" ".config"
+        python3 - <<'PY'
+        from pathlib import Path
+
+        path = Path(".config")
+        kept = [
+            line for line in path.read_text().splitlines()
+            if not line.startswith("CONFIG_PACKAGE_")
+            and not (line.startswith("# CONFIG_PACKAGE_")
+                     and line.endswith(" is not set"))
+        ]
+        # 清除固件中无关的显式软件包，仅保留 x86_64 ABI 与目标设置。
+        # 当前 feed 的 nginx-full / nginx-ssl 存在 Kconfig 交叉诊断。
+        # 与现有 x86.config 一样显式选择所需 Nginx 变体，不能通过
+        # IGNORE_ERRORS 或删除 defconfig 校验来绕过选择失败。
+        kept.extend([
+            "CONFIG_PACKAGE_luci-app-all=y",
+            "CONFIG_PACKAGE_nginx-full=y",
+            "CONFIG_PACKAGE_nginx-ssl=y",
+        ])
+        path.write_text("\n".join(kept) + "\n")
+        PY
+        make defconfig 2>&1 | tee /tmp/luci-app-all-defconfig.log
+        cp tmp/.config-package.in /tmp/luci-app-all-config-package.in
+        python3 - <<'PY'
+        from pathlib import Path
+        import re
+
+        selected = {}
+        for line in Path(".config").read_text().splitlines():
+            match = re.fullmatch(r"CONFIG_PACKAGE_([^=]+)=([ym])", line)
+            if match:
+                selected[match.group(1)] = match.group(2)
+
+        required = {
+            "luci-app-all",
+            "luci-app-wol",
+            "luci-app-svtool",
+            "luci",
+            "nginx-full",
+            "nginx-mod-stream",
+            "openssh-client",
+            "openssh-server",
+            "openssh-sftp-server",
+            "openssh-sftp-client",
+        }
+        missing = sorted(p for p in required if selected.get(p) not in {"m", "y"})
+        if missing:
+            raise SystemExit("ERROR: Unresolved luci-app-all dependencies: " + ", ".join(missing))
+
+        luci_packages = sorted(
+            p for p in selected if p.startswith(("luci-", "libluci"))
+        )
+        if "luci-app-antiblock" in selected:
+            raise SystemExit("ERROR: An unrelated full-LuCI package was selected.")
+
+        Path("/tmp/luci-app-all-selected-packages.txt").write_text(
+            "\n".join(sorted(selected)) + "\n"
+        )
+        Path("/tmp/luci-app-all-selected-luci-packages.txt").write_text(
+            "\n".join(luci_packages) + "\n"
+        )
+        print(f"Resolved {len(selected)} packages in the target dependency closure")
+        print(f"LuCI-family packages: {len(luci_packages)}")
+        print("\n".join(luci_packages))
+        print("Only packages required by the meta-package build will be exported.")
+        print("Kernel-module APKs required through LuCI's PPP dependency remain included.")
+        PY
+
+    - name: Enable ccache and Generate Independent Cache Key
+      id: cache_key
+      run: |
+        set -euo pipefail
+        cd "/home/runner/openwrt"
+        if ! grep -q '^CONFIG_CCACHE=y$' .config; then
+          echo "CONFIG_CCACHE=y" >> .config
+        fi
+        echo "CCACHE_DIR=/home/runner/openwrt/.ccache" >> "$GITHUB_ENV"
+        make defconfig
+        SOURCE_HASH=$({
+          printf 'config=%s\n' "$(sha256sum .config | awk '{print $1}')"
+          printf 'openwrt=%s\n' "$(git rev-parse HEAD)"
+          for feed in feeds/*; do
+            [ -e "${feed}/.git" ] || continue
+            printf '%s=%s\n' "$(basename "$feed")" "$(git -C "$feed" rev-parse HEAD)"
+          done
+        } | sha256sum | awk '{print $1}')
+        # 独立前缀，防止全量 LuCI 或固件配置的 build_dir 污染本闭包。
+        echo "key=luci-app-all-build-${{ runner.os }}-${BRANCH_NAME}-${SOURCE_HASH}" >> "$GITHUB_OUTPUT"
+
+    - name: Restore Compatible Package Build Cache
+      uses: actions/cache@v4
+      id: cache
+      with:
+        path: |
+          /home/runner/openwrt/dl
+          /home/runner/openwrt/build_dir
+          /home/runner/openwrt/staging_dir
+          /home/runner/openwrt/.ccache
+        key: ${{ steps.cache_key.outputs.key }}
+        restore-keys: |
+          luci-app-all-build-${{ runner.os }}-${{ env.BRANCH_NAME }}-
+
+    - name: Build Dependency APKs Without Firmware Images
+      run: |
+        set -euo pipefail
+        cd "/home/runner/openwrt"
+        make defconfig
+        # bin/ 不在缓存中，但显式清理可确保 Release 不包含上次构建的残留。
+        rm -rf bin
+        test -f "package/feeds/luci/luci-app-all/Makefile"
+        test "$(awk -F= '/^CONFIG_TARGET_BOARD=/{gsub(/"/, "", $2); print $2}' .config)" = "x86"
+        test "$(awk -F= '/^CONFIG_TARGET_SUBTARGET=/{gsub(/"/, "", $2); print $2}' .config)" = "64"
+
+        # 单包目标由 OpenWrt 递归展开依赖，包括 PPP 所需的内核包。
+        # 不调用 package/compile，以免把整套 x86 默认固件软件包拉回来；
+        # 也不调用 target/install 或默认 world，因此不生成固件镜像。
+        build_jobs=$(nproc)
+        test "${build_jobs}" -ge 1
+        echo "Building luci-app-all and its recursive dependencies with ${build_jobs} top-level make jobs"
+        make -j"${build_jobs}" V=s BUILD_LOG=1 \
+          package/feeds/luci/luci-app-all/compile 2>&1 | \
+          tee /tmp/luci-app-all-build.log
+        make package/index 2>&1 | tee /tmp/luci-app-all-package-index.log
+
+    - name: Verify and Prepare APK Release
+      run: |
+        set -euo pipefail
+        release_tag="${version_name}-luci-app-all-$(date +%s)"
+        echo "release_tag=$release_tag" >> "$GITHUB_ENV"
+
+        cd "/home/runner/openwrt"
+        rm -rf ./artifact
+        mkdir -p ./artifact/package
+        (
+          cd ./bin
+          for dir in packages targets; do
+            [ -d "$dir" ] || continue
+            find "$dir" -type f \( -name '*.apk' -o -name '*.ipk' \) \
+              -exec cp --parents '{}' ../artifact/package/ \;
+          done
+        )
+
+        built_apk_count=$(find ./bin -type f -name '*.apk' | wc -l)
+        saved_apk_count=$(find ./artifact/package -type f -name '*.apk' | wc -l)
+        built_ipk_count=$(find ./bin -type f -name '*.ipk' | wc -l)
+        saved_ipk_count=$(find ./artifact/package -type f -name '*.ipk' | wc -l)
+        echo "APK: built=$built_apk_count, collected=$saved_apk_count"
+        echo "IPK: built=$built_ipk_count, collected=$saved_ipk_count"
+        if [ "$built_apk_count" -eq 0 ] && [ "$built_ipk_count" -eq 0 ]; then
+          echo "ERROR: No APK/IPK packages were found under bin/."
+          exit 1
+        fi
+        if [ "$built_apk_count" -ne "$saved_apk_count" ] || [ "$built_ipk_count" -ne "$saved_ipk_count" ]; then
+          echo "ERROR: Some generated packages were not collected."
+          exit 1
+        fi
+        if find ./bin/targets -type f \( -name '*.img' -o -name '*.img.gz' -o -name '*.vdi' -o -name '*.vmdk' \) | grep -q .; then
+          echo "ERROR: A firmware image was produced by the package-only workflow."
+          exit 1
+        fi
+
+        APK_TOOL="/home/runner/openwrt/staging_dir/host/bin/apk"
+        if [ "$built_apk_count" -gt 0 ] && [ ! -x "$APK_TOOL" ]; then
+          echo "ERROR: APK files exist but the OpenWrt host apk tool is unavailable."
+          exit 1
+        fi
+        export APK_TOOL
+        python3 - <<'PY'
+        import json
+        import os
+        import re
+        import subprocess
+        import tarfile
+        from pathlib import Path
+
+        selected = set(Path("/tmp/luci-app-all-selected-packages.txt").read_text().split())
+        required = {
+            "luci-app-all", "luci-app-wol", "luci-app-svtool", "luci",
+            "nginx-full", "nginx-mod-stream", "openssh-client",
+            "openssh-server", "openssh-sftp-server", "openssh-sftp-client",
+        }
+        packages = {}
+        providers = {}
+        apk_tool = os.environ.get("APK_TOOL")
+        for path in Path("bin").rglob("*.apk"):
+            # APK v3 使用 ADB 封装，不是普通 tar.gz；manifest 只输出文件
+            # 校验和，不是包名。adbdump 直接读取真实 name/depends 元数据。
+            result = subprocess.run(
+                [apk_tool, "adbdump", "--format", "json", str(path.resolve())],
+                check=True, capture_output=True, text=True,
+            )
+            info = json.loads(result.stdout)["info"]
+            name = info.get("name")
+            if not name:
+                raise RuntimeError(f"APK has no name in its metadata: {path}")
+            packages[name] = info
+            for provide in info.get("provides", []):
+                provide_name = provide.split("=", 1)[0]
+                providers.setdefault(provide_name, []).append(name)
+        for path in Path("bin").rglob("*.ipk"):
+            with tarfile.open(path, "r:*") as archive:
+                members = [m for m in archive.getmembers()
+                           if m.name in {"control.tar.gz", "./control.tar.gz"}]
+                if len(members) != 1:
+                    raise RuntimeError(f"IPK has no control.tar.gz: {path}")
+                with tarfile.open(fileobj=archive.extractfile(members[0]), mode="r:*") as control:
+                    entry = next((m for m in control.getmembers()
+                                  if m.name in {"control", "./control"}), None)
+                    if entry is None:
+                        raise RuntimeError(f"IPK has no control metadata: {path}")
+                    metadata = control.extractfile(entry).read().decode()
+                    fields = dict(line.split(":", 1)
+                                  for line in metadata.splitlines() if ":" in line)
+                    name = fields.get("Package", "").strip()
+                    if not name:
+                        raise RuntimeError(f"IPK has no Package metadata: {path}")
+                    packages[name] = {
+                        "name": name,
+                        "depends": re.split(r",\s*", fields.get("Depends", "").strip()),
+                        "provides": re.split(r",\s*", fields.get("Provides", "").strip()),
+                    }
+
+        def dependency_name(expression):
+            # 支持 APK 版本约束与 | 选择；只去掉比较约束，不误删
+            # 包名中的连字符、下划线或 ABI 后缀。
+            return re.split(r"[=<>~]", expression, maxsplit=1)[0].strip()
+
+        missing_selected = sorted(required - packages.keys())
+        missing_luci = sorted(
+            p for p in selected
+            if p.startswith(("luci-", "libluci"))
+            and p not in packages and p not in providers
+        )
+        visited = set()
+        missing_runtime = set()
+        queue = ["luci-app-all"]
+        while queue:
+            name = queue.pop()
+            if name in visited:
+                continue
+            visited.add(name)
+            if name not in packages:
+                missing_runtime.add(name)
+                continue
+            for expression in packages[name].get("depends", []):
+                if not expression:
+                    continue
+                choices = [dependency_name(choice) for choice in expression.split("|")]
+                satisfied = [choice for choice in choices if choice in packages or choice in providers]
+                if not satisfied:
+                    missing_runtime.update(choices)
+                    continue
+                # 同名包与 ABI/虚拟提供并存，全部纳入检查，避免漏掉
+                # 已生成的 ABI 后缀包或替代实现。
+                for choice in satisfied:
+                    if choice in packages:
+                        queue.append(choice)
+                    queue.extend(providers.get(choice, []))
+
+        Path("luci-app-all-selected-packages.txt").write_text(
+            "\n".join(sorted(selected)) + "\n"
+        )
+        Path("luci-app-all-produced-packages.txt").write_text(
+            "\n".join(sorted(packages)) + "\n"
+        )
+        Path("luci-app-all-runtime-closure.txt").write_text(
+            "\n".join(sorted(visited)) + "\n"
+        )
+        Path("luci-app-all-runtime-provided-packages.txt").write_text(
+            "\n".join(sorted(name for name in visited if name in providers)) + "\n"
+        )
+        missing = sorted(set(missing_selected + missing_luci) | missing_runtime)
+        if missing:
+            Path("luci-app-all-missing-packages.txt").write_text(
+                "\n".join(missing) + "\n"
+            )
+            print("Missing selected LuCI or runtime dependency packages:")
+            print("\n".join(missing))
+            raise SystemExit("ERROR: The selected or runtime dependency closure is incomplete.")
+        print(f"Verified all {len(required)} direct meta-package dependency names.")
+        print(f"Verified every selected LuCI package has a real APK.")
+        print(f"Verified {len(visited)} runtime packages from the root APK's metadata.")
+        print(f"Collected {len(packages)} generated package variants, including dependencies.")
+        PY
+
+        cp /tmp/luci-app-all-selected-packages.txt ./artifact/
+        cp /tmp/luci-app-all-selected-luci-packages.txt ./artifact/
+        cp ./luci-app-all-produced-packages.txt ./artifact/
+        cp ./luci-app-all-runtime-closure.txt ./artifact/
+        cp .config ./artifact/luci-app-all.config
+        find ./artifact/package -type f -printf '%P\n' | sort > ./artifact/package-file-list.txt
+        (
+          cd ./artifact
+          zip -q -0 -r "../SV-Wrt-LuCI-App-All-SV-${release_tag}.zip" \
+            package package-file-list.txt luci-app-all-selected-packages.txt \
+            luci-app-all-selected-luci-packages.txt luci-app-all-produced-packages.txt \
+            luci-app-all-runtime-closure.txt luci-app-all-runtime-provided-packages.txt \
+            luci-app-all.config
+        )
+
+    - name: Upload Package Archive as Workflow Artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: luci-app-all-packages-${{ github.run_id }}
+        path: /home/runner/openwrt/SV-Wrt-LuCI-App-All-SV-${{ env.release_tag }}.zip
+        if-no-files-found: error
+        retention-days: 7
+
+    - name: Upload Build Diagnostics When Build Does Not Succeed
+      if: ${{ failure() || cancelled() }}
+      run: |
+        set -euo pipefail
+        cd "/home/runner/openwrt"
+        rm -rf /tmp/luci-app-all-diagnostics
+        mkdir -p /tmp/luci-app-all-diagnostics/tmp /tmp/luci-app-all-diagnostics/openwrt-logs
+        for file in .config tmp/.config-package.in; do
+          if [ -f "$file" ]; then
+            cp -f "$file" "/tmp/luci-app-all-diagnostics/$file"
+          fi
+        done
+        if [ -d logs ]; then
+          cp -a logs/. /tmp/luci-app-all-diagnostics/openwrt-logs/
+        fi
+        for name in luci-app-all-defconfig.log luci-app-all-config-package.in \
+          luci-app-all-selected-packages.txt luci-app-all-selected-luci-packages.txt \
+          luci-app-all-build.log luci-app-all-package-index.log \
+          luci-app-all-missing-packages.txt; do
+          for file in "/tmp/$name" "/home/runner/openwrt/$name"; do
+            if [ -f "$file" ]; then
+              cp -f "$file" "/tmp/luci-app-all-diagnostics/$name"
+            fi
+          done
+        done
+        find /tmp/luci-app-all-diagnostics -type f -printf '%P\n' | sort
+
+    - name: Upload Build Diagnostics Archive
+      if: ${{ failure() || cancelled() }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: luci-app-all-build-diagnostics-${{ github.run_id }}
+        path: /tmp/luci-app-all-diagnostics
+        include-hidden-files: true
+        if-no-files-found: error
+
+    - name: Create Release and Upload APK Asset
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: ${{ env.release_tag }}
+        name: SV-Wrt-LuCI-App-All-${{ env.release_tag }}
+        draft: false
+        prerelease: false
+        files: |
+          /home/runner/openwrt/SV-Wrt-LuCI-App-All-SV-${{ env.release_tag }}.zip
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
