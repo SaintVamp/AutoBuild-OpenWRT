@@ -70,14 +70,10 @@ jobs:
                      and line.endswith(" is not set"))
         ]
         # 清除固件中无关的显式软件包，仅保留 x86_64 ABI 与目标设置。
-        # 当前 feed 的 nginx-full / nginx-ssl 存在 Kconfig 交叉诊断。
-        # 与现有 x86.config 一样显式选择所需 Nginx 变体，不能通过
-        # IGNORE_ERRORS 或删除 defconfig 校验来绕过选择失败。
-        kept.extend([
-            "CONFIG_PACKAGE_luci-app-all=y",
-            "CONFIG_PACKAGE_nginx-full=y",
-            "CONFIG_PACKAGE_nginx-ssl=y",
-        ])
+        # luci-app-all 已显式依赖 nginx-full。额外强制选择 nginx-ssl 会与
+        # 它的互斥条件组成 Kconfig 循环，导致 nginx-full 最终被禁用。
+        # 依赖仍由 defconfig 展开，下面的闭包校验会检查实际选择结果。
+        kept.append("CONFIG_PACKAGE_luci-app-all=y")
         path.write_text("\n".join(kept) + "\n")
         PY
         make defconfig 2>&1 | tee /tmp/luci-app-all-defconfig.log
@@ -160,6 +156,21 @@ jobs:
         key: ${{ steps.cache_key.outputs.key }}
         restore-keys: |
           luci-app-all-build-${{ runner.os }}-${{ env.BRANCH_NAME }}-
+
+    - name: Prepare Host Tools and Toolchain
+      run: |
+        set -euo pipefail
+        cd "/home/runner/openwrt"
+        build_jobs=$(nproc)
+        test "${build_jobs}" -ge 1
+        # 单包编译不会自动准备宿主 openssl/libdeflate 和交叉工具链。
+        # 与完整固件构建一样先准备它们，但不进入 package/compile 或 target/install。
+        make -j"${build_jobs}" V=s BUILD_LOG=1 tools/compile 2>&1 | \
+          tee /tmp/luci-app-all-tools-build.log
+        make -j"${build_jobs}" V=s BUILD_LOG=1 toolchain/compile 2>&1 | \
+          tee /tmp/luci-app-all-toolchain-build.log
+        test -x staging_dir/host/bin/openssl
+        test -x staging_dir/host/bin/libdeflate-gzip
 
     - name: Build Dependency APKs Without Firmware Images
       run: |
@@ -392,6 +403,7 @@ jobs:
         fi
         for name in luci-app-all-defconfig.log luci-app-all-config-package.in \
           luci-app-all-selected-packages.txt luci-app-all-selected-luci-packages.txt \
+          luci-app-all-tools-build.log luci-app-all-toolchain-build.log \
           luci-app-all-build.log luci-app-all-package-index.log \
           luci-app-all-missing-packages.txt; do
           for file in "/tmp/$name" "/home/runner/openwrt/$name"; do
@@ -400,6 +412,12 @@ jobs:
             fi
           done
         done
+        # 早期失败可能尚未产生任何构建文件，仍需留下可上传的诊断说明。
+        if ! find /tmp/luci-app-all-diagnostics -type f -print -quit | grep -q .; then
+          printf '%s\n' \
+            "Build stopped before diagnostic files were generated; inspect the job log." \
+            > /tmp/luci-app-all-diagnostics/build-status.txt
+        fi
         find /tmp/luci-app-all-diagnostics -type f -printf '%P\n' | sort
 
     - name: Upload Build Diagnostics Archive
