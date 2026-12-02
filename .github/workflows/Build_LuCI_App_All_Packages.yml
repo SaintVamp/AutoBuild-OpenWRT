@@ -5,6 +5,14 @@ on:
     branches:
       - pack
   workflow_dispatch:
+    inputs:
+      confirm:
+        description: "输入 build，确认编译 luci-app-all 及其依赖闭包"
+        required: true
+        type: choice
+        options:
+          - build
+        default: build
 
 permissions:
   contents: write
@@ -21,6 +29,10 @@ env:
 jobs:
   build_luci_app_all_packages:
     runs-on: ubuntu-latest
+    # 支持 GitHub 网页 Actions 中的 Run workflow，默认编译全部必需依赖。
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.confirm == 'build'
 
     steps:
     - name: Checkout Repository
@@ -100,6 +112,10 @@ jobs:
             "openssh-sftp-server",
             "openssh-sftp-client",
         }
+        required.update(
+            "luci-i18n-" + name + "-zh-cn"
+            for name in ("base", "firewall", "package-manager", "svtool", "wol")
+        )
         missing = sorted(p for p in required if selected.get(p) not in {"m", "y"})
         if missing:
             raise SystemExit("ERROR: Unresolved luci-app-all dependencies: " + ", ".join(missing))
@@ -251,6 +267,10 @@ jobs:
             "nginx-full", "nginx-mod-stream", "openssh-client",
             "openssh-server", "openssh-sftp-server", "openssh-sftp-client",
         }
+        required.update(
+            "luci-i18n-" + name + "-zh-cn"
+            for name in ("base", "firewall", "package-manager", "svtool", "wol")
+        )
         packages = {}
         providers = {}
         apk_tool = os.environ.get("APK_TOOL")
